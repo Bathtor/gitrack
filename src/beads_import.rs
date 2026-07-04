@@ -177,8 +177,8 @@ fn apply_relationships(records: &[BeadsIssue], issues: &mut [Issue]) -> Result<(
             let source = lookup_ref(&ids_by_ref, dependency.issue_id.as_str())?;
             let target = lookup_ref(&ids_by_ref, dependency.depends_on_id.as_str())?;
             match dependency.kind.as_str() {
-                "blocked-by" => add_blocking(issues, &indexes_by_id, source, target),
-                "blocks" => add_blocking(issues, &indexes_by_id, target, source),
+                "blocked-by" => add_blocking(issues, &indexes_by_id, target, source),
+                "blocks" => add_blocking(issues, &indexes_by_id, source, target),
                 "parent-child" => add_parent_child(issues, &indexes_by_id, target, source)?,
                 "discovered-from" => add_link(issues, &indexes_by_id, source, target),
                 other => {
@@ -414,9 +414,10 @@ mod tests {
 
         assert_eq!(child.parent, Some(parent.id));
         assert_eq!(parent.children, vec![child.id]);
-        assert_eq!(child.blocked_by, vec![blocker.id]);
-        assert!(blocker.blocks.contains(&child.id));
-        assert!(source.blocked_by.contains(&blocker.id));
+        assert!(blocker.blocked_by.contains(&child.id));
+        assert!(child.blocks.contains(&blocker.id));
+        assert!(blocker.blocked_by.contains(&source.id));
+        assert!(source.blocks.contains(&blocker.id));
         assert_eq!(blocker.status_reason.as_deref(), Some("Completed"));
         assert_eq!(blocker.comments[0].body, "Comment body");
         assert!(child.body.contains("## Design"));
