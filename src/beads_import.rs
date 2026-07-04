@@ -85,13 +85,14 @@ fn parse_records(input: &str) -> Result<Vec<BeadsIssue>> {
             }
             .build()
         })?;
+        let record_type = record.record_type.as_deref().unwrap_or("issue");
         ensure!(
-            record.record_type == "issue",
+            record_type == "issue",
             ImportSnafu {
                 reason: format!(
                     "line {} has unsupported record type `{}`",
                     index + 1,
-                    record.record_type
+                    record_type
                 )
             }
         );
@@ -336,8 +337,8 @@ struct BeadsImportSummary {
 
 #[derive(Debug, Deserialize)]
 struct BeadsIssue {
-    #[serde(rename = "_type")]
-    record_type: String,
+    #[serde(rename = "_type", default)]
+    record_type: Option<String>,
     id: String,
     title: String,
     description: String,
@@ -423,6 +424,34 @@ mod tests {
         assert!(child.body.contains("## Design"));
         assert_eq!(child.links[0].target, source.id);
         assert_eq!(child.links[0].label, DISCOVERED_FROM_LABEL);
+    }
+
+    #[test]
+    fn imports_maintain_rs_export_without_record_type() {
+        let (_temp, store, input) = import_store();
+        fs::write(
+            &input,
+            r#"{"id":"maintain-rs-6fu","title":"Replace scalapb-ujson with internal protobuf JSON codec","description":"Implement a minimal internal protobuf-to-ujson codec in shared/pbjson/codec, switch the frontend bridge to use it, add tests that freeze the current JSON contract with Rust, and remove the scalapb-ujson dependency. The codec must fail loudly for unsupported protobuf features so future schema additions do not silently encode incorrectly.","status":"closed","priority":2,"issue_type":"task","assignee":"Lars Kroll","owner":"bathtor@googlemail.com","created_at":"2026-04-05T12:37:00Z","created_by":"Lars Kroll","updated_at":"2026-04-05T12:48:40Z","closed_at":"2026-04-05T12:48:40Z","close_reason":"Closed","dependency_count":0,"dependent_count":0,"comment_count":0}
+{"id":"maintain-rs-zob","title":"Debounce entry notifications until items are stable","description":"Notifications should only be registered after an entry has remained unchanged for a defined period. Implement this as a debounce based on the existing timer library rather than immediate registration on every change. The mechanism should be designed so it can be reused later for replication, which should also only run once an item is stable enough. Expected work includes defining where the debounce boundary lives, how updates reset or coalesce the timer, and what constitutes the stable point for registration. This task should likely produce a reusable stabilization primitive rather than a notifications-only special case. The quiet period should be configurable rather than hard-coded.","status":"open","priority":2,"issue_type":"task","owner":"bathtor@googlemail.com","created_at":"2026-03-22T18:27:02Z","created_by":"Lars Kroll","updated_at":"2026-03-22T18:48:25Z","dependency_count":0,"dependent_count":0,"comment_count":0}
+{"id":"maintain-rs-ooq","title":"Move pbjson codec tests into shared project","description":"Relocate the protobuf JSON codec spec from the root test tree into the shared Scala.js test tree so the tests live with the module that owns the codec.","status":"closed","priority":3,"issue_type":"task","assignee":"Lars Kroll","owner":"bathtor@googlemail.com","created_at":"2026-04-05T13:10:40Z","created_by":"Lars Kroll","updated_at":"2026-04-05T13:16:27Z","closed_at":"2026-04-05T13:16:27Z","close_reason":"Closed","dependency_count":0,"dependent_count":0,"comment_count":0}
+{"id":"maintain-rs-im5","title":"Try updating upickle to latest 4.x","description":"Confirm the latest upickle release, update the shared Scala.js dependency locally, and run the repository checks to see whether the current code and new internal protobuf JSON codec work unchanged on the latest 4.x release. Do not push or close until reviewed.","status":"closed","priority":3,"issue_type":"task","assignee":"Lars Kroll","owner":"bathtor@googlemail.com","created_at":"2026-04-05T13:00:51Z","created_by":"Lars Kroll","updated_at":"2026-04-05T13:07:34Z","closed_at":"2026-04-05T13:07:34Z","close_reason":"Reviewed and completed","dependency_count":0,"dependent_count":0,"comment_count":0}
+{"id":"maintain-rs-3z6","title":"Rename internal pbjson codec package","description":"Move the internal protobuf JSON codec into com.lkroll.maintainrs.shared.codec.pbjson and tidy repetitive imports in the affected Scala files.","status":"closed","priority":3,"issue_type":"task","assignee":"Lars Kroll","owner":"bathtor@googlemail.com","created_at":"2026-04-05T12:56:23Z","created_by":"Lars Kroll","updated_at":"2026-04-05T13:07:34Z","closed_at":"2026-04-05T13:07:34Z","close_reason":"Reviewed and completed","dependency_count":0,"dependent_count":0,"comment_count":0}
+"#,
+        )
+        .expect("write beads input");
+
+        let summary = import_beads_into_store(&store, &input).expect("import beads");
+        assert_eq!(summary.imported, 5);
+
+        let issues = store.load_issues().expect("load imported issues");
+        let closed = Store::resolve_issue(&issues, "maintain-rs-6fu").expect("closed issue");
+        let open = Store::resolve_issue(&issues, "maintain-rs-zob").expect("open issue");
+
+        assert_eq!(closed.status, IssueStatus::Closed);
+        assert_eq!(closed.status_reason.as_deref(), Some("Closed"));
+        assert_eq!(closed.assignee.as_deref(), Some("Lars Kroll"));
+        assert_eq!(open.status, IssueStatus::Open);
+        assert_eq!(open.assignee, None);
     }
 
     fn import_store() -> (TempDir, Store, PathBuf) {
