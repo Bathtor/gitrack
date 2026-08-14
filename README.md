@@ -20,10 +20,16 @@ are intended to be explicit.
 
 ## Install
 
-From a checkout of this repository:
+From a checkout of this repository on Linux or macOS:
 
 ```bash
 ./install.sh # Install the current checkout globally.
+```
+
+On Windows, use PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 # Install globally.
 ```
 
 That installs the current checkout with `cargo install --path ... --locked --force`.
@@ -103,8 +109,8 @@ do not rewrite other issue files. If a merge produces a ref clash, use the UUID
 form to rename one side, for example `gitrack ref <uuid> <new-ref>`, then stage
 the resolved issue files with Git.
 
-Windows has not been tested yet. The storage layout relies on symlink support,
-which may require additional Windows configuration or privileges.
+Existing issues can be read and updated on Windows, but issue creation and ref
+changes are currently unsupported there because they require symlink aliases.
 
 Issue files are readable TOML and include fields for UUID, ref, title, body,
 status, status reason, type, priority, labels, assignee, relationships,

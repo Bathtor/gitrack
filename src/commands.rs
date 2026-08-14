@@ -1,10 +1,14 @@
 //! CLI argument parsing and command execution.
 
-#[cfg(feature = "beads-import")]
+#[cfg(windows)]
+use std::io::{self, Write};
+#[cfg(all(feature = "beads-import", not(windows)))]
 use std::path::PathBuf;
 use std::{env, path::Path};
 
 use clap::{Parser, Subcommand};
+#[cfg(windows)]
+use snafu::ResultExt;
 use snafu::ensure;
 use uuid::Uuid;
 
@@ -24,6 +28,9 @@ use crate::{
         print_issue_detail, print_issue_summaries, print_json, sort_issue_refs,
     },
 };
+
+#[cfg(windows)]
+use crate::error::{ReadStdinSnafu, WindowsInitNotAcknowledgedSnafu, WriteStderrSnafu};
 
 const DEFAULT_LINK_LABEL: &str = "relates to";
 
@@ -50,8 +57,12 @@ pub(crate) enum Command {
         after_help = "Creates .gitrack/config.toml and the configured issue directory. The default issue directory is ./issues. New issues default to type `task` and priority 3 unless configured during init; those defaults can later be changed by editing .gitrack/config.toml directly."
     )]
     Init(InitArgs),
+    #[cfg_attr(
+        windows,
+        command(about = "Create a new issue (unsupported on Windows)")
+    )]
+    #[cfg_attr(not(windows), command(about = "Create a new issue"))]
     #[command(
-        about = "Create a new issue",
         after_help = "Refs are generated automatically unless --ref is provided. Use explicit refs mainly for child issues such as parent.1."
     )]
     Create(CreateArgs),
@@ -72,8 +83,12 @@ pub(crate) enum Command {
         after_help = "Status values are fixed: open, in-progress, closed. Use close/reopen/claim for common workflow transitions."
     )]
     Update(UpdateArgs),
+    #[cfg_attr(
+        windows,
+        command(about = "Rename or regenerate an issue ref (unsupported on Windows)")
+    )]
+    #[cfg_attr(not(windows), command(about = "Rename or regenerate an issue ref"))]
     #[command(
-        about = "Rename or regenerate an issue ref",
         after_help = "Omit NEW_REF to generate a fresh automatic ref. Dependencies use UUIDs internally, so ref renames do not rewrite other issue files."
     )]
     Ref(RefArgs),
@@ -106,7 +121,7 @@ pub(crate) enum Command {
     Agents(AgentsArgs),
     #[command(about = "Export issue data")]
     Export(ExportArgs),
-    #[cfg(feature = "beads-import")]
+    #[cfg(all(feature = "beads-import", not(windows)))]
     #[command(name = "import-beads", hide = true)]
     ImportBeads(BeadsImportArgs),
 }
@@ -249,7 +264,14 @@ pub(crate) struct UpdateArgs {
     #[arg(long, help = "Clear the issue assignee")]
     clear_assignee: bool,
 
-    #[arg(long = "ref", help = "Rename the user-visible ref")]
+    #[cfg_attr(
+        windows,
+        arg(
+            long = "ref",
+            help = "Rename the user-visible ref (unsupported on Windows)"
+        )
+    )]
+    #[cfg_attr(not(windows), arg(long = "ref", help = "Rename the user-visible ref"))]
     reference: Option<String>,
 }
 
@@ -387,7 +409,7 @@ pub(crate) struct JsonExportArgs {
     pretty: bool,
 }
 
-#[cfg(feature = "beads-import")]
+#[cfg(all(feature = "beads-import", not(windows)))]
 #[derive(Debug, clap::Args)]
 pub(crate) struct BeadsImportArgs {
     #[arg(help = "Path to a Beads JSONL issue export")]
@@ -418,12 +440,13 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Comment(args) => comment(args, cli.json),
         Command::Agents(args) => agents(args, cli.json),
         Command::Export(args) => export(args),
-        #[cfg(feature = "beads-import")]
+        #[cfg(all(feature = "beads-import", not(windows)))]
         Command::ImportBeads(args) => crate::beads_import::import_beads(&args.path, cli.json),
     }
 }
 
 fn init(args: InitArgs, json: bool) -> Result<()> {
+    acknowledge_windows_init_limitations()?;
     let store = Store::init(
         Path::new("."),
         args.prefix,
@@ -454,7 +477,38 @@ fn init(args: InitArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+/// Require an explicit acknowledgement before creating a restricted Windows store.
+fn acknowledge_windows_init_limitations() -> Result<()> {
+    let mut stderr = io::stderr().lock();
+    writeln!(
+        stderr,
+        "Warning: gitrack can read and update existing issues on Windows, but creating issues and changing refs are not supported because they require symlink aliases."
+    )
+    .context(WriteStderrSnafu)?;
+    write!(stderr, "Initialise issue tracking anyway? [y/N] ").context(WriteStderrSnafu)?;
+    stderr.flush().context(WriteStderrSnafu)?;
+
+    let mut acknowledgement = String::new();
+    io::stdin()
+        .read_line(&mut acknowledgement)
+        .context(ReadStdinSnafu)?;
+    let acknowledged = matches!(
+        acknowledgement.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    );
+    ensure!(acknowledged, WindowsInitNotAcknowledgedSnafu);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+/// No acknowledgement is needed on platforms that can create ref aliases.
+fn acknowledge_windows_init_limitations() -> Result<()> {
+    Ok(())
+}
+
 fn create(args: CreateArgs, json: bool) -> Result<()> {
+    Store::ensure_ref_alias_mutation_supported("issue creation (`gitrack create`)")?;
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
     let id = Uuid::now_v7();
@@ -579,6 +633,9 @@ fn show(args: &ShowArgs, json: bool) -> Result<()> {
 }
 
 fn update(args: UpdateArgs, json: bool) -> Result<()> {
+    if args.reference.is_some() {
+        Store::ensure_ref_alias_mutation_supported("ref changes (`gitrack update --ref`)")?;
+    }
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
 
@@ -642,6 +699,7 @@ fn update(args: UpdateArgs, json: bool) -> Result<()> {
 }
 
 fn rename_ref(args: RefArgs, json: bool) -> Result<()> {
+    Store::ensure_ref_alias_mutation_supported("ref changes (`gitrack ref`)")?;
     let store = Store::open(Path::new("."))?;
     let RefCommandIssues {
         mut issues,

@@ -1,7 +1,7 @@
 //! Library entry point for the Git-native issue tracker CLI.
 
 mod agents;
-#[cfg(feature = "beads-import")]
+#[cfg(all(feature = "beads-import", not(windows)))]
 mod beads_import;
 mod commands;
 pub mod error;
