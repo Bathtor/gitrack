@@ -446,6 +446,7 @@ pub fn run(cli: Cli) -> Result<()> {
 }
 
 fn init(args: InitArgs, json: bool) -> Result<()> {
+    #[cfg(windows)]
     acknowledge_windows_init_limitations()?;
     let store = Store::init(
         Path::new("."),
@@ -501,13 +502,8 @@ fn acknowledge_windows_init_limitations() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
-/// No acknowledgement is needed on platforms that can create ref aliases.
-fn acknowledge_windows_init_limitations() -> Result<()> {
-    Ok(())
-}
-
 fn create(args: CreateArgs, json: bool) -> Result<()> {
+    #[cfg(windows)]
     Store::ensure_ref_alias_mutation_supported("issue creation (`gitrack create`)")?;
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
@@ -633,6 +629,7 @@ fn show(args: &ShowArgs, json: bool) -> Result<()> {
 }
 
 fn update(args: UpdateArgs, json: bool) -> Result<()> {
+    #[cfg(windows)]
     if args.reference.is_some() {
         Store::ensure_ref_alias_mutation_supported("ref changes (`gitrack update --ref`)")?;
     }
@@ -699,6 +696,7 @@ fn update(args: UpdateArgs, json: bool) -> Result<()> {
 }
 
 fn rename_ref(args: RefArgs, json: bool) -> Result<()> {
+    #[cfg(windows)]
     Store::ensure_ref_alias_mutation_supported("ref changes (`gitrack ref`)")?;
     let store = Store::open(Path::new("."))?;
     let RefCommandIssues {

@@ -224,6 +224,7 @@ impl Store {
     }
 
     pub(crate) fn save_issue(&self, issue: &Issue) -> Result<()> {
+        #[cfg(windows)]
         self.preflight_issue_save(issue)?;
         let path = self.issue_path(issue.id);
         fs::create_dir_all(&self.issues_dir).context(CreateDirSnafu {
@@ -247,12 +248,6 @@ impl Store {
     /// Reject operations that need to create, remove, or rename ref aliases.
     pub(crate) fn ensure_ref_alias_mutation_supported(operation: &'static str) -> Result<()> {
         UnsupportedWindowsOperationSnafu { operation }.fail()
-    }
-
-    #[cfg(not(windows))]
-    /// Ref alias mutations are supported on symlink-capable builds.
-    pub(crate) fn ensure_ref_alias_mutation_supported(_operation: &'static str) -> Result<()> {
-        Ok(())
     }
 
     /// Rebuild the top-level ref aliases for a fully loaded issue set.
@@ -388,12 +383,6 @@ impl Store {
 
         let alias_path = self.ref_alias_path(&issue.reference);
         Self::validate_alias_path(&alias_path, &issue.reference, issue.id)
-    }
-
-    #[cfg(not(windows))]
-    /// Symlink-capable builds perform their alias work after writing the issue.
-    fn preflight_issue_save(&self, _issue: &Issue) -> Result<()> {
-        Ok(())
     }
 
     /// Ensure the issue's current ref has a valid alias, creating it when absent.
