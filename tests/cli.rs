@@ -1,5 +1,7 @@
 //! End-to-end CLI workflow tests.
 
+#![cfg(not(windows))]
+
 use std::{
     fs,
     path::{Path, PathBuf},

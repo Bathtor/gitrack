@@ -25,7 +25,7 @@ jobs:
               run: |
                   node <<'JS'
                   const body = process.env.PR_BODY || "";
-                  const trailerPattern = /^Signed-off-by:\s+[^<>\n]+ <[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>\s*$/im;
+                  const trailerPattern = /^[ \t]*Signed-off-by:[ \t]+[^<>\r\n]+[ \t]+<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>[ \t]*$/im;
 
                   if (trailerPattern.test(body)) {
                     console.log("Found DCO sign-off in the PR description.");

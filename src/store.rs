@@ -26,6 +26,9 @@ use crate::{
     model::{Config, DEFAULT_ISSUE_PRIORITY, Issue, IssueDir, IssueKind, IssueRef},
 };
 
+#[cfg(windows)]
+use crate::error::UnsupportedWindowsOperationSnafu;
+
 const CONFIG_DIR: &str = ".gitrack";
 pub(crate) const DEFAULT_ISSUES_DIR: &str = "issues";
 const CONFIG_FILE: &str = "config.toml";
@@ -126,9 +129,11 @@ impl Store {
         let config_text = fs::read_to_string(&config_path).context(ReadFileSnafu {
             path: config_path.clone(),
         })?;
-        let config: Config = toml::from_str(&config_text).context(ParseTomlSnafu {
-            path: config_path.clone(),
-        })?;
+        let config: Config = toml::from_str(&config_text)
+            .boxed()
+            .context(ParseTomlSnafu {
+                path: config_path.clone(),
+            })?;
         let issues_dir = root.join(config.issue_dir.as_path());
 
         Ok(Self {
@@ -185,8 +190,9 @@ impl Store {
 
             let issue_text =
                 fs::read_to_string(&path).context(ReadFileSnafu { path: path.clone() })?;
-            let issue: Issue =
-                toml::from_str(&issue_text).context(ParseTomlSnafu { path: path.clone() })?;
+            let issue: Issue = toml::from_str(&issue_text)
+                .boxed()
+                .context(ParseTomlSnafu { path: path.clone() })?;
             ensure!(
                 issue.id == file_id,
                 IssueFileNameMismatchSnafu {
@@ -218,6 +224,8 @@ impl Store {
     }
 
     pub(crate) fn save_issue(&self, issue: &Issue) -> Result<()> {
+        #[cfg(windows)]
+        self.preflight_issue_save(issue)?;
         let path = self.issue_path(issue.id);
         fs::create_dir_all(&self.issues_dir).context(CreateDirSnafu {
             path: self.issues_dir.clone(),
@@ -228,9 +236,18 @@ impl Store {
         })?;
         let serialised = toml::to_string_pretty(issue).context(SerialiseTomlSnafu)?;
         fs::write(&path, serialised).context(WriteFileSnafu { path })?;
-        self.ensure_ref_alias(issue)?;
-        self.remove_stale_ref_aliases(issue)?;
+        #[cfg(not(windows))]
+        {
+            self.ensure_ref_alias(issue)?;
+            self.remove_stale_ref_aliases(issue)?;
+        }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    /// Reject operations that need to create, remove, or rename ref aliases.
+    pub(crate) fn ensure_ref_alias_mutation_supported(operation: &'static str) -> Result<()> {
+        UnsupportedWindowsOperationSnafu { operation }.fail()
     }
 
     /// Rebuild the top-level ref aliases for a fully loaded issue set.
@@ -340,6 +357,32 @@ impl Store {
         let token = uuid_to_base36(Uuid::now_v7());
 
         generated_ref_for_token(self.config.ref_prefix.as_str(), &token, &existing_refs)
+    }
+
+    #[cfg(windows)]
+    /// Ensure a Windows save updates an existing issue without changing its ref.
+    fn preflight_issue_save(&self, issue: &Issue) -> Result<()> {
+        let path = self.issue_path(issue.id);
+        let existing_text = match fs::read_to_string(&path) {
+            Ok(existing_text) => existing_text,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                return Self::ensure_ref_alias_mutation_supported(
+                    "creating issues or changing issue refs",
+                );
+            }
+            Err(source) => return Err(source).context(ReadFileSnafu { path }),
+        };
+        let existing: Issue = toml::from_str(&existing_text)
+            .boxed()
+            .context(ParseTomlSnafu { path: path.clone() })?;
+        if existing.reference != issue.reference {
+            return Self::ensure_ref_alias_mutation_supported(
+                "creating issues or changing issue refs",
+            );
+        }
+
+        let alias_path = self.ref_alias_path(&issue.reference);
+        Self::validate_alias_path(&alias_path, &issue.reference, issue.id)
     }
 
     /// Ensure the issue's current ref has a valid alias, creating it when absent.
@@ -461,7 +504,7 @@ impl Store {
         Ok(())
     }
 
-    /// Validate one alias as a relative symlink to the canonical UUID file.
+    /// Validate one alias as a relative symlink or Windows checkout surrogate.
     fn validate_alias_path(path: &Path, reference: &IssueRef, id: Uuid) -> Result<()> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
@@ -479,17 +522,34 @@ impl Store {
             }
         };
 
-        ensure!(
-            metadata.file_type().is_symlink(),
-            InvalidRefAliasSnafu {
+        let target = if metadata.file_type().is_symlink() {
+            fs::read_link(path).context(ReadLinkSnafu {
                 path: path.to_path_buf(),
-                reason: "must be a symlink".to_string()
+            })?
+        } else {
+            #[cfg(windows)]
+            {
+                ensure!(
+                    metadata.is_file(),
+                    InvalidRefAliasSnafu {
+                        path: path.to_path_buf(),
+                        reason: "must be a symlink or Git checkout surrogate".to_string()
+                    }
+                );
+                let target = fs::read_to_string(path).context(ReadFileSnafu {
+                    path: path.to_path_buf(),
+                })?;
+                PathBuf::from(target)
             }
-        );
-
-        let target = fs::read_link(path).context(ReadLinkSnafu {
-            path: path.to_path_buf(),
-        })?;
+            #[cfg(not(windows))]
+            {
+                return InvalidRefAliasSnafu {
+                    path: path.to_path_buf(),
+                    reason: "must be a symlink".to_string(),
+                }
+                .fail();
+            }
+        };
         let expected_target = ref_alias_target(id);
         ensure!(
             target == expected_target,
@@ -1002,6 +1062,7 @@ mod tests {
         assert!(store.issue_data_dir().exists());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn missing_issue_dir_loads_as_empty_and_is_recreated_on_write() {
         let temp = tempfile::tempdir().expect("create tempdir");
@@ -1022,6 +1083,7 @@ mod tests {
         assert_ref_alias(&store, &issue);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn save_issue_creates_ref_alias() {
         let (_temp, store) = test_store();
@@ -1032,6 +1094,7 @@ mod tests {
         assert_ref_alias(&store, &issue);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn save_issue_removes_stale_ref_alias_on_ref_rename() {
         let (_temp, store) = test_store();
@@ -1047,6 +1110,57 @@ mod tests {
         let issues = store.load_issues().expect("load issues");
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].reference.as_str(), "project-renamed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_updates_existing_issue_without_changing_surrogate_alias() {
+        let (_temp, store) = test_store();
+        let mut issue = test_issue("project-a1b2c3d4");
+        save_test_issue(&store, &issue);
+        let alias_path = store.ref_alias_path(&issue.reference);
+        let alias_before = fs::read(&alias_path).expect("read alias before save");
+
+        issue.title = "Updated on Windows".to_string();
+        store.save_issue(&issue).expect("save existing issue");
+
+        let alias_after = fs::read(alias_path).expect("read alias after save");
+        assert_eq!(alias_after, alias_before);
+        let loaded = store.load_issues().expect("load updated issue");
+        assert_eq!(loaded[0].title, "Updated on Windows");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_rejects_new_issue_before_writing() {
+        let (_temp, store) = test_store();
+        let issue = test_issue("project-a1b2c3d4");
+
+        let error = store.save_issue(&issue).expect_err("reject new issue");
+
+        assert!(matches!(error, Error::UnsupportedWindowsOperation { .. }));
+        assert!(!store.issue_path(issue.id).exists());
+        assert!(!store.ref_alias_path(&issue.reference).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_save_rejects_ref_change_before_writing() {
+        let (_temp, store) = test_store();
+        let mut issue = test_issue("project-original");
+        save_test_issue(&store, &issue);
+        let issue_path = store.issue_path(issue.id);
+        let original_document = fs::read_to_string(&issue_path).expect("read original issue");
+
+        issue.reference = IssueRef::parse("project-renamed").expect("valid ref");
+        let error = store.save_issue(&issue).expect_err("reject ref change");
+
+        assert!(matches!(error, Error::UnsupportedWindowsOperation { .. }));
+        assert_eq!(
+            fs::read_to_string(issue_path).expect("read preserved issue"),
+            original_document
+        );
+        assert!(!store.ref_alias_path(&issue.reference).exists());
     }
 
     #[test]
@@ -1102,6 +1216,7 @@ mod tests {
         assert!(matches!(error, Error::MissingRefAlias { .. }));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn non_symlink_ref_aliases_are_rejected() {
         let (_temp, store) = test_store();
@@ -1122,7 +1237,7 @@ mod tests {
         write_issue(&store.issue_path(issue.id), &issue);
         let alias_path = store.ref_alias_path(&issue.reference);
         let wrong_target = ref_alias_target(Uuid::now_v7());
-        create_issue_symlink(&wrong_target, &alias_path).expect("create stale ref alias");
+        write_ref_alias(&alias_path, &wrong_target);
 
         let error = store.load_issues().expect_err("stale ref alias");
 
@@ -1133,11 +1248,11 @@ mod tests {
     fn extra_ref_aliases_are_rejected() {
         let (_temp, store) = test_store();
         let issue = test_issue("project-a1b2c3d4");
-        store.save_issue(&issue).expect("save issue");
+        save_test_issue(&store, &issue);
         let extra_ref = IssueRef::parse("project-extra").expect("valid ref");
         let alias_path = store.ref_alias_path(&extra_ref);
         let target = ref_alias_target(issue.id);
-        create_issue_symlink(&target, &alias_path).expect("create extra ref alias");
+        write_ref_alias(&alias_path, &target);
 
         let error = store.load_issues().expect_err("extra ref alias");
 
@@ -1151,8 +1266,8 @@ mod tests {
         let mut work_item = test_issue("project-blocked");
         work_item.blocked_by.push(prerequisite.id);
         prerequisite.blocks.push(work_item.id);
-        store.save_issue(&prerequisite).expect("save blocker");
-        store.save_issue(&work_item).expect("save blocked");
+        save_test_issue(&store, &prerequisite);
+        save_test_issue(&store, &work_item);
 
         let issues = store.load_issues().expect("load mirrored blockers");
 
@@ -1165,8 +1280,8 @@ mod tests {
         let prerequisite = test_issue("project-blocker");
         let mut work_item = test_issue("project-blocked");
         work_item.blocked_by.push(prerequisite.id);
-        store.save_issue(&prerequisite).expect("save blocker");
-        store.save_issue(&work_item).expect("save blocked");
+        save_test_issue(&store, &prerequisite);
+        save_test_issue(&store, &work_item);
 
         let error = store.load_issues().expect_err("missing mirror");
 
@@ -1185,8 +1300,8 @@ mod tests {
         let mut prerequisite = test_issue("project-blocker");
         let work_item = test_issue("project-blocked");
         prerequisite.blocks.push(work_item.id);
-        store.save_issue(&prerequisite).expect("save blocker");
-        store.save_issue(&work_item).expect("save blocked");
+        save_test_issue(&store, &prerequisite);
+        save_test_issue(&store, &work_item);
 
         let error = store.load_issues().expect_err("missing blocks mirror");
 
@@ -1206,8 +1321,8 @@ mod tests {
         let mut child_issue = test_issue("project-child");
         parent_issue.children.push(child_issue.id);
         child_issue.parent = Some(parent_issue.id);
-        store.save_issue(&parent_issue).expect("save parent");
-        store.save_issue(&child_issue).expect("save child");
+        save_test_issue(&store, &parent_issue);
+        save_test_issue(&store, &child_issue);
 
         let issues = store.load_issues().expect("load mirrored hierarchy");
 
@@ -1220,8 +1335,8 @@ mod tests {
         let mut parent_issue = test_issue("project-parent");
         let child_issue = test_issue("project-child");
         parent_issue.children.push(child_issue.id);
-        store.save_issue(&parent_issue).expect("save parent");
-        store.save_issue(&child_issue).expect("save child");
+        save_test_issue(&store, &parent_issue);
+        save_test_issue(&store, &child_issue);
 
         let error = store.load_issues().expect_err("missing hierarchy mirror");
 
@@ -1240,8 +1355,8 @@ mod tests {
         let parent_issue = test_issue("project-parent");
         let mut child_issue = test_issue("project-child");
         child_issue.parent = Some(parent_issue.id);
-        store.save_issue(&parent_issue).expect("save parent");
-        store.save_issue(&child_issue).expect("save child");
+        save_test_issue(&store, &parent_issue);
+        save_test_issue(&store, &child_issue);
 
         let error = store.load_issues().expect_err("missing parent mirror");
 
@@ -1263,8 +1378,8 @@ mod tests {
         parent.children.push(child.id);
         child.parent = Some(parent.id);
         child.children.push(parent.id);
-        store.save_issue(&parent).expect("save parent");
-        store.save_issue(&child).expect("save child");
+        save_test_issue(&store, &parent);
+        save_test_issue(&store, &child);
 
         let error = store.load_issues().expect_err("hierarchy cycle");
 
@@ -1284,8 +1399,8 @@ mod tests {
             target: target.id,
             label: "relates to".to_string(),
         });
-        store.save_issue(&source).expect("save source");
-        store.save_issue(&target).expect("save target");
+        save_test_issue(&store, &source);
+        save_test_issue(&store, &target);
 
         let error = store.load_issues().expect_err("duplicate link");
 
@@ -1297,7 +1412,7 @@ mod tests {
         let (_temp, store) = test_store();
         let mut issue = test_issue("project-source");
         issue.children.push(Uuid::now_v7());
-        store.save_issue(&issue).expect("save issue");
+        save_test_issue(&store, &issue);
 
         let error = store.load_issues().expect_err("missing target");
 
@@ -1353,6 +1468,27 @@ mod tests {
         fs::write(path, serialised).expect("write issue");
     }
 
+    fn save_test_issue(store: &Store, issue: &Issue) {
+        #[cfg(not(windows))]
+        store.save_issue(issue).expect("save issue");
+        #[cfg(windows)]
+        {
+            fs::create_dir_all(store.issue_data_dir()).expect("create issue data dir");
+            write_issue(&store.issue_path(issue.id), issue);
+            let alias_path = store.ref_alias_path(&issue.reference);
+            let target = ref_alias_target(issue.id);
+            write_ref_alias(&alias_path, &target);
+        }
+    }
+
+    fn write_ref_alias(path: &Path, target: &Path) {
+        #[cfg(not(windows))]
+        create_issue_symlink(target, path).expect("create ref alias");
+        #[cfg(windows)]
+        fs::write(path, target.to_string_lossy().as_bytes()).expect("write ref alias surrogate");
+    }
+
+    #[cfg(not(windows))]
     fn assert_ref_alias(store: &Store, issue: &Issue) {
         let alias_path = store.ref_alias_path(&issue.reference);
         let metadata = fs::symlink_metadata(&alias_path).expect("read alias metadata");

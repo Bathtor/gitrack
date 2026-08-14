@@ -87,10 +87,24 @@ pub enum Error {
     ))]
     UnsupportedSymlink { path: PathBuf, target: PathBuf },
 
+    #[snafu(display(
+        "{operation} is not supported on Windows because gitrack cannot create the required symlink ref aliases; use a symlink-capable checkout"
+    ))]
+    UnsupportedWindowsOperation { operation: &'static str },
+
+    #[snafu(display("failed to read the Windows initialisation acknowledgement: {source}"))]
+    ReadStdin { source: std::io::Error },
+
+    #[snafu(display("failed to write the Windows initialisation warning: {source}"))]
+    WriteStderr { source: std::io::Error },
+
+    #[snafu(display("Windows initialisation was not acknowledged; no files were changed"))]
+    WindowsInitNotAcknowledged,
+
     #[snafu(display("failed to parse TOML from {}: {source}", path.display()))]
     ParseToml {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
 
     #[snafu(display("failed to serialise TOML: {source}"))]

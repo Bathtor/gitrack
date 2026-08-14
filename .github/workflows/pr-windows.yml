@@ -1,0 +1,44 @@
+name: pr-windows
+
+on:
+    pull_request:
+    push:
+        branches:
+            - main
+    workflow_dispatch:
+
+concurrency:
+    group: pr-windows-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: true
+
+permissions:
+    contents: read
+
+env:
+    CARGO_TERM_COLOR: always
+
+jobs:
+    windows:
+        name: windows
+        runs-on: windows-latest
+
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@v6
+
+            - name: Install stable Rust
+              uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: clippy, rustfmt
+
+            - name: Cache Rust build artifacts
+              uses: Swatinem/rust-cache@v2
+
+            - name: Check formatting
+              run: cargo fmt --all --check
+
+            - name: Run clippy
+              run: cargo clippy --workspace --all-targets --all-features --no-deps --locked -- -D warnings -W clippy::pedantic
+
+            - name: Run workspace tests
+              run: cargo test --workspace --all-features --locked -- --test-threads=1
