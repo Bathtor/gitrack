@@ -9,6 +9,9 @@ use std::{
 use lscolors::{FontStyle, Indicator, LsColors, Style};
 use serde::Serialize;
 use snafu::{OptionExt, ResultExt};
+use terminal_size::{Width, terminal_size};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::{
@@ -39,7 +42,7 @@ pub(crate) fn emit_issue(
 }
 
 fn print_issue_summary(palette: &HumanPalette, index: &IssueIndex<'_>, issue: &Issue) {
-    println!("{}", issue_summary_line(palette, index, issue));
+    println!("{}", issue_summary_line(palette, index, issue, None));
 }
 
 pub(crate) fn print_issue_summaries(
@@ -49,8 +52,14 @@ pub(crate) fn print_issue_summaries(
 ) -> Result<()> {
     let index = IssueIndex::new(issues);
     let roots = summary_tree_with_ancestors(&index, selected)?;
+    let terminal_width = if io::stdout().is_terminal() {
+        // Leave the rightmost cell unused so the following newline cannot trigger a wrap.
+        terminal_size().map(|(Width(width), _)| usize::from(width).saturating_sub(1))
+    } else {
+        None
+    };
     for root in &roots {
-        print_issue_summary_node(palette, &index, root, 0);
+        print_issue_summary_node(palette, &index, root, 0, terminal_width);
     }
     Ok(())
 }
@@ -59,17 +68,73 @@ pub(crate) fn sort_issue_refs(issues: &mut [&Issue]) {
     issues.sort_by(|left, right| issue_order(left, right));
 }
 
-fn issue_summary_line(palette: &HumanPalette, index: &IssueIndex<'_>, issue: &Issue) -> String {
+fn issue_summary_line(
+    palette: &HumanPalette,
+    index: &IssueIndex<'_>,
+    issue: &Issue,
+    available_width: Option<usize>,
+) -> String {
     let blocked = is_blocked_by_unresolved_issue(index, issue);
     let marker = palette.paint(status_role(issue, blocked), status_marker(issue, blocked));
     let reference = palette.paint(HumanRole::IssueRef, issue.reference.to_string());
-    let title = palette.paint(HumanRole::Title, &issue.title);
     let badge = summary_badge(palette, issue, blocked);
-    let blocker_note = blocking_summary(index, issue)
+    let blockers = blocking_summary(index, issue);
+    let blocker_note = blockers
+        .as_ref()
         .map(|summary| format!("  {}", palette.paint(HumanRole::Blocked, summary)))
         .unwrap_or_default();
+    let title = if let Some(width) = available_width {
+        let plain_palette = HumanPalette {
+            enabled: false,
+            colours: None,
+        };
+        let plain_badge = summary_badge(&plain_palette, issue, blocked);
+        let plain_blocker_note = blockers
+            .as_ref()
+            .map(|summary| format!("  {summary}"))
+            .unwrap_or_default();
+        let fixed = format!(
+            "{} {}    [{plain_badge}]{plain_blocker_note}",
+            status_marker(issue, blocked),
+            issue.reference
+        );
+        if UnicodeWidthStr::width(fixed.as_str()) > width {
+            // The fixed metadata cannot fit beside the reference; keep it on a continuation line.
+            let first_line_prefix =
+                format!("{} {}  ", status_marker(issue, blocked), issue.reference);
+            let title_width =
+                width.saturating_sub(UnicodeWidthStr::width(first_line_prefix.as_str()));
+            let title = palette.paint(HumanRole::Title, truncate_title(&issue.title, title_width));
+            return format!("{marker} {reference}  {title}\n[{badge}]{blocker_note}");
+        }
+        let title_width = width.saturating_sub(UnicodeWidthStr::width(fixed.as_str()));
+        truncate_title(&issue.title, title_width)
+    } else {
+        issue.title.clone()
+    };
+    let title = palette.paint(HumanRole::Title, title);
 
     format!("{marker} {reference}  {title}  [{badge}]{blocker_note}")
+}
+
+/// Shorten a title at a grapheme boundary while reserving one column for the ellipsis.
+fn truncate_title(title: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(title) <= width {
+        return title.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+
+    let mut end = 0;
+    for (start, grapheme) in title.grapheme_indices(true) {
+        let next_end = start + grapheme.len();
+        if UnicodeWidthStr::width(&title[..next_end]) > width - 1 {
+            break;
+        }
+        end = next_end;
+    }
+    format!("{}…", &title[..end])
 }
 
 pub(crate) fn print_issue_detail(_config: &Config, issues: &[Issue], issue: &Issue) -> Result<()> {
@@ -474,18 +539,42 @@ fn print_issue_summary_node(
     index: &IssueIndex<'_>,
     node: &DisplayIssueNode<'_>,
     depth: usize,
+    terminal_width: Option<usize>,
 ) {
-    let line = issue_summary_line(palette, index, node.issue);
-    if depth == 0 {
-        println!("{line}");
-    } else {
-        let indent = "  ".repeat(depth);
-        println!("{indent}↳ {line}");
-    }
+    println!(
+        "{}",
+        issue_summary_node_line(palette, index, node.issue, depth, terminal_width)
+    );
 
     for child in &node.children {
-        print_issue_summary_node(palette, index, child, depth + 1);
+        print_issue_summary_node(palette, index, child, depth + 1, terminal_width);
     }
+}
+
+/// Render one tree row after reserving the columns used by its hierarchy prefix.
+fn issue_summary_node_line(
+    palette: &HumanPalette,
+    index: &IssueIndex<'_>,
+    issue: &Issue,
+    depth: usize,
+    terminal_width: Option<usize>,
+) -> String {
+    let prefix = if depth == 0 {
+        String::new()
+    } else {
+        format!("{}↳ ", "  ".repeat(depth))
+    };
+    let available_width =
+        terminal_width.map(|width| width.saturating_sub(UnicodeWidthStr::width(prefix.as_str())));
+    let line = issue_summary_line(palette, index, issue, available_width);
+    if line.contains('\n') {
+        let continuation_indent = " ".repeat(UnicodeWidthStr::width(prefix.as_str()).max(2));
+        return format!(
+            "{prefix}{}",
+            line.replace('\n', &format!("\n{continuation_indent}"))
+        );
+    }
+    format!("{prefix}{line}")
 }
 
 fn summary_badge(palette: &HumanPalette, issue: &Issue, blocked: bool) -> String {
@@ -985,6 +1074,85 @@ mod tests {
     }
 
     #[test]
+    fn terminal_list_truncates_only_the_title() {
+        let mut issue = test_issue("gitrack-work", IssueStatus::Open, 3);
+        issue.title = "Write the first Logbook article about Elm syntax".to_string();
+        let issues = [issue];
+        let index = IssueIndex::new(&issues);
+        let palette = HumanPalette {
+            enabled: false,
+            colours: None,
+        };
+
+        let terminal_line = issue_summary_node_line(&palette, &index, &issues[0], 0, Some(60));
+        let piped_line = issue_summary_node_line(&palette, &index, &issues[0], 0, None);
+
+        assert!(UnicodeWidthStr::width(terminal_line.as_str()) <= 60);
+        assert!(terminal_line.starts_with("□ gitrack-work  "));
+        assert!(terminal_line.contains("…  [P3 · OPEN · task]"));
+        assert!(piped_line.contains(&issues[0].title));
+    }
+
+    #[test]
+    fn nested_terminal_list_reserves_hierarchy_and_badge_width() {
+        let mut issue = test_issue("gitrack-child", IssueStatus::InProgress, 3);
+        issue.title = "Build the minimal personal site at www.lars-kroll.com".to_string();
+        issue.assignee = Some("codex".to_string());
+        let issues = [issue];
+        let index = IssueIndex::new(&issues);
+        let palette = HumanPalette {
+            enabled: false,
+            colours: None,
+        };
+
+        let line = issue_summary_node_line(&palette, &index, &issues[0], 1, Some(60));
+
+        assert!(UnicodeWidthStr::width(line.as_str()) <= 60);
+        assert!(line.starts_with("  ↳ ◆ gitrack-child  "));
+        assert!(line.contains("…  [P3 · IN-PROGRESS · task · codex]"));
+
+        let narrow_line = issue_summary_node_line(&palette, &index, &issues[0], 1, Some(39));
+        let narrow_lines = narrow_line.lines().collect::<Vec<_>>();
+        assert_eq!(narrow_lines.len(), 2);
+        assert!(narrow_lines[0].starts_with("  ↳ ◆ gitrack-child  "));
+        assert!(narrow_lines[0].ends_with('…'));
+        assert_eq!(narrow_lines[1], "    [P3 · IN-PROGRESS · task · codex]");
+        assert!(
+            narrow_lines
+                .iter()
+                .all(|line| UnicodeWidthStr::width(*line) <= 39)
+        );
+    }
+
+    #[test]
+    fn colour_codes_do_not_reduce_the_title_budget() {
+        let mut issue = test_issue("gitrack-work", IssueStatus::Open, 3);
+        issue.title = "Write the first Logbook article about Elm syntax".to_string();
+        let issues = [issue];
+        let index = IssueIndex::new(&issues);
+        let plain = HumanPalette {
+            enabled: false,
+            colours: None,
+        };
+        let coloured = test_palette("di=31:ln=32:fi=33");
+
+        let plain_line = issue_summary_node_line(&plain, &index, &issues[0], 0, Some(80));
+        let coloured_line = issue_summary_node_line(&coloured, &index, &issues[0], 0, Some(80));
+
+        assert!(coloured_line.contains('\u{1b}'));
+        assert_eq!(without_ansi(&coloured_line), plain_line);
+        assert!(UnicodeWidthStr::width(plain_line.as_str()) <= 80);
+    }
+
+    #[test]
+    fn title_truncation_preserves_graphemes_and_wide_characters() {
+        assert_eq!(truncate_title("e\u{301}clair", 2), "e\u{301}…");
+        assert_eq!(truncate_title("界面", 3), "界…");
+        assert_eq!(truncate_title("Long title", 1), "…");
+        assert_eq!(truncate_title("Long title", 0), "");
+    }
+
+    #[test]
     fn summary_tree_with_ancestors_rejects_hierarchy_cycles() {
         let mut parent = test_issue("gitrack-parent", IssueStatus::Open, 1);
         let mut child = test_issue("gitrack-child", IssueStatus::Open, 1);
@@ -1003,6 +1171,25 @@ mod tests {
             enabled: true,
             colours: Some(LsColors::from_string(lscolors)),
         }
+    }
+
+    /// Remove the SGR sequences produced by the test palette for visible-width assertions.
+    fn without_ansi(input: &str) -> String {
+        let mut result = String::new();
+        let mut chars = input.chars();
+        while let Some(character) = chars.next() {
+            if character == '\u{1b}' {
+                assert_eq!(chars.next(), Some('['));
+                for code_character in chars.by_ref() {
+                    if code_character == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                result.push(character);
+            }
+        }
+        result
     }
 
     fn test_issue(reference: &str, status: IssueStatus, priority: u8) -> Issue {
