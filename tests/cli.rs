@@ -742,6 +742,277 @@ fn claim_sets_in_progress_and_rejects_closed_issues() {
 }
 
 #[test]
+fn closing_a_parent_requires_all_children_to_be_closed() {
+    let (_temp, workdir) = initialised_workdir();
+    let parent = create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    create_issue_with_priority(&workdir, "In progress", "project-z", 3);
+    create_issue_with_priority(&workdir, "Open", "project-a", 3);
+    link_child(&workdir, "project-parent", "project-z");
+    link_child(&workdir, "project-parent", "project-a");
+    claim_issue(&workdir, "project-z");
+    let parent_id = issue_id(&parent);
+    let parent_before = issue_file_content(&workdir, &parent_id);
+
+    for args in [
+        &["close", "project-parent", "--reason", "won't do"][..],
+        &[
+            "--json",
+            "update",
+            "project-parent",
+            "--status",
+            "closed",
+            "--title",
+            "Changed title",
+        ][..],
+    ] {
+        let output = run_failure(&workdir, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.stdout.as_slice(), b"");
+        assert!(stderr.contains("cannot close `project-parent`"));
+        assert!(stderr.contains("(project-a, project-z)"));
+        assert_eq!(issue_file_content(&workdir, &parent_id), parent_before);
+    }
+
+    run_success(&workdir, &["close", "project-a"]);
+    run_success(&workdir, &["close", "project-z"]);
+    let closed = run_json(
+        &workdir,
+        &["--json", "update", "project-parent", "--status", "closed"],
+    );
+    assert_eq!(closed["status"], "closed");
+}
+
+#[test]
+fn a_closed_parent_rejects_unfinished_child_work() {
+    let (_temp, workdir) = initialised_workdir();
+    let parent = create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    let child = create_issue_with_priority(&workdir, "Child", "project-child", 3);
+    run_success(&workdir, &["close", "project-parent"]);
+    let parent_id = issue_id(&parent);
+    let child_id = issue_id(&child);
+    let parent_before = issue_file_content(&workdir, &parent_id);
+    let child_before = issue_file_content(&workdir, &child_id);
+
+    let output = run_failure(
+        &workdir,
+        &["link", "project-parent", "project-child", "--child"],
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("closed parent `project-parent`"));
+    assert_eq!(issue_file_content(&workdir, &parent_id), parent_before);
+    assert_eq!(issue_file_content(&workdir, &child_id), child_before);
+
+    run_success(&workdir, &["close", "project-child"]);
+    link_child(&workdir, "project-parent", "project-child");
+    let parent_before = issue_file_content(&workdir, &parent_id);
+    let child_before = issue_file_content(&workdir, &child_id);
+
+    for args in [
+        &["reopen", "project-child"][..],
+        &["reopen", "project-child", "-r"][..],
+        &["update", "project-child", "--status", "open"][..],
+        &["update", "project-child", "--status", "in-progress"][..],
+    ] {
+        let output = run_failure(&workdir, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("child `project-child`"));
+        assert!(stderr.contains("closed parent `project-parent`"));
+        assert_eq!(issue_file_content(&workdir, &parent_id), parent_before);
+        assert_eq!(issue_file_content(&workdir, &child_id), child_before);
+    }
+
+    run_success(&workdir, &["reopen", "project-parent"]);
+    let reopened = run_json(&workdir, &["--json", "reopen", "project-child"]);
+    assert_eq!(reopened["status"], "open");
+}
+
+#[test]
+fn recursive_status_changes_follow_child_links_and_only_apply_status_to_descendants() {
+    let (_temp, workdir) = initialised_workdir();
+    create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    create_issue_with_priority(&workdir, "Child", "project-child", 3);
+    create_issue_with_priority(&workdir, "Grandchild", "project-grandchild", 3);
+    let done = create_issue_with_priority(&workdir, "Already done", "project-done", 3);
+    let dependency = create_issue_with_priority(&workdir, "Dependency", "project-dependency", 3);
+    link_child(&workdir, "project-parent", "project-child");
+    link_child(&workdir, "project-child", "project-grandchild");
+    link_child(&workdir, "project-parent", "project-done");
+    run_success(
+        &workdir,
+        &[
+            "link",
+            "project-parent",
+            "project-dependency",
+            "--blocked-by",
+        ],
+    );
+    run_success(
+        &workdir,
+        &["close", "project-done", "--reason", "Already resolved"],
+    );
+    run_success(
+        &workdir,
+        &[
+            "update",
+            "project-grandchild",
+            "--status-reason",
+            "Planning",
+        ],
+    );
+    let done_id = issue_id(&done);
+    let done_before = issue_file_content(&workdir, &done_id);
+    let dependency_id = issue_id(&dependency);
+    let dependency_before = issue_file_content(&workdir, &dependency_id);
+
+    let closed = run_json(
+        &workdir,
+        &[
+            "--json",
+            "close",
+            "project-parent",
+            "--recursive",
+            "--reason",
+            "Completed",
+        ],
+    );
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["status_reason"], "Completed");
+    assert_eq!(closed["comments"][0]["body"], "Completed");
+    assert_eq!(issue_file_content(&workdir, &done_id), done_before);
+    assert_eq!(
+        issue_file_content(&workdir, &dependency_id),
+        dependency_before
+    );
+    for reference in ["project-child", "project-grandchild"] {
+        let child = run_json(&workdir, &["--json", "show", reference]);
+        assert_eq!(child["status"], "closed");
+        assert_eq!(child["closed_at"], closed["closed_at"]);
+        assert!(child.get("status_reason").is_none());
+        assert_eq!(child["comments"], serde_json::json!([]));
+    }
+
+    run_success(&workdir, &["reopen", "project-parent", "-r"]);
+    let reopened = run_json(&workdir, &["export", "json"]);
+    for reference in [
+        "project-parent",
+        "project-child",
+        "project-grandchild",
+        "project-done",
+    ] {
+        let issue = issue_by_ref(&reopened, reference);
+        assert_eq!(issue["status"], "open");
+        assert!(issue.get("closed_at").is_none());
+        assert!(issue.get("status_reason").is_none());
+    }
+}
+
+#[test]
+fn recursive_update_requires_status_as_the_only_edit_option() {
+    let (_temp, workdir) = initialised_workdir();
+    let parent = create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    let child = create_issue_with_priority(&workdir, "Child", "project-child", 3);
+    link_child(&workdir, "project-parent", "project-child");
+    let parent_id = issue_id(&parent);
+    let child_id = issue_id(&child);
+    let parent_before = issue_file_content(&workdir, &parent_id);
+    let child_before = issue_file_content(&workdir, &child_id);
+
+    let output = run_failure(&workdir, &["update", "project-parent", "-r"]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--status"));
+    assert_eq!(issue_file_content(&workdir, &parent_id), parent_before);
+    assert_eq!(issue_file_content(&workdir, &child_id), child_before);
+
+    for edit in [
+        &["--title", "Updated"][..],
+        &["--body", "Updated"][..],
+        &["--status-reason", "Parent only"][..],
+        &["--clear-status-reason"][..],
+        &["--type", "task"][..],
+        &["--priority", "1"][..],
+        &["--label", "updated"][..],
+        &["--clear-labels"][..],
+        &["--assignee", "someone"][..],
+        &["--clear-assignee"][..],
+        &["--ref", "project-renamed"][..],
+    ] {
+        let mut args = vec![
+            "update",
+            "project-parent",
+            "--recursive",
+            "--status",
+            "closed",
+        ];
+        args.extend_from_slice(edit);
+        let output = run_failure(&workdir, &args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot be used with") && stderr.contains(edit[0]),
+            "expected a recursive update conflict for {edit:?}, got {stderr}"
+        );
+        assert_eq!(issue_file_content(&workdir, &parent_id), parent_before);
+        assert_eq!(issue_file_content(&workdir, &child_id), child_before);
+    }
+    assert!(!workdir.join("issues/project-renamed.toml").exists());
+}
+
+#[test]
+fn recursive_update_traverses_descendants_already_at_the_target_status() {
+    let (_temp, workdir) = initialised_workdir();
+    create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    let child = create_issue_with_priority(&workdir, "Child", "project-child", 3);
+    create_issue_with_priority(&workdir, "Grandchild", "project-grandchild", 3);
+    link_child(&workdir, "project-parent", "project-child");
+    link_child(&workdir, "project-child", "project-grandchild");
+
+    for status in ["closed", "open"] {
+        let parent = run_json(
+            &workdir,
+            &[
+                "--json",
+                "update",
+                "project-parent",
+                "-r",
+                "--status",
+                status,
+            ],
+        );
+        assert_eq!(parent["status"], status);
+        for reference in ["project-child", "project-grandchild"] {
+            let descendant = run_json(&workdir, &["--json", "show", reference]);
+            assert_eq!(descendant["status"], status);
+        }
+    }
+
+    run_success(
+        &workdir,
+        &[
+            "update",
+            "project-child",
+            "--status",
+            "in-progress",
+            "--status-reason",
+            "Already started",
+        ],
+    );
+    let child_id = issue_id(&child);
+    let child_before = issue_file_content(&workdir, &child_id);
+    let parent = run_json(
+        &workdir,
+        &[
+            "--json",
+            "update",
+            "project-parent",
+            "-r",
+            "--status",
+            "in-progress",
+        ],
+    );
+    assert_eq!(parent["status"], "in-progress");
+    assert_eq!(issue_file_content(&workdir, &child_id), child_before);
+    let grandchild = run_json(&workdir, &["--json", "show", "project-grandchild"]);
+    assert_eq!(grandchild["status"], "in-progress");
+}
+
+#[test]
 fn list_and_ready_sort_by_priority_then_recent_update() {
     let temp = tempfile::tempdir().expect("create tempdir");
     let workdir = temp.path().join("project");

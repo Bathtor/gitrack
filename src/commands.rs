@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 #[cfg(all(feature = "beads-import", not(windows)))]
 use std::path::PathBuf;
-use std::{env, path::Path};
+use std::{collections::HashMap, env, path::Path};
 
 use clap::{Parser, Subcommand};
 #[cfg(windows)]
@@ -15,7 +15,8 @@ use uuid::Uuid;
 use crate::{
     agents::update_agents_file,
     error::{
-        Error, InvalidRelationshipCommandSnafu, InvalidStatusSnafu, ResolvedIssueSnafu, Result,
+        ClosedParentSnafu, Error, InvalidRelationshipCommandSnafu, InvalidStatusSnafu,
+        ResolvedIssueSnafu, Result, UnfinishedChildrenSnafu,
     },
     model::{
         Comment, Config, DEFAULT_ISSUE_PRIORITY, DEFAULT_ISSUE_TYPE, Issue, IssueKind, IssueLink,
@@ -80,7 +81,7 @@ pub(crate) enum Command {
     Show(ShowArgs),
     #[command(
         about = "Update editable issue fields",
-        after_help = "Status values are fixed: open, in-progress, closed. Use close/reopen/claim for common workflow transitions."
+        after_help = "Status values are fixed: open, in-progress, closed. Use --recursive with --status as the only edit option. Use close/reopen/claim for common workflow transitions."
     )]
     Update(UpdateArgs),
     #[cfg_attr(
@@ -99,7 +100,7 @@ pub(crate) enum Command {
     Claim(ClaimArgs),
     #[command(
         about = "Create a relationship between two issues",
-        after_help = "Defaults to a free-form `relates to` link. Use --child for hierarchy, --blocked-by for ordering constraints, --label for one-way context, and --bidirectional for two free-form links."
+        after_help = "Defaults to a free-form `relates to` link. Use --child for hierarchy, --blocked-by for ordering constraints, --label for one-way context, and --bidirectional for two free-form links. A closed parent can only be linked to a closed child."
     )]
     Link(LinkArgs),
     #[command(
@@ -109,10 +110,13 @@ pub(crate) enum Command {
     Unlink(UnlinkArgs),
     #[command(
         about = "Close an issue",
-        after_help = "The optional reason is stored as status_reason and also recorded as a comment."
+        after_help = "All children must be closed. Use --recursive to close unfinished descendants as well. The optional reason is stored as status_reason and recorded as a comment on the selected issue."
     )]
     Close(CloseArgs),
-    #[command(about = "Reopen a closed issue")]
+    #[command(
+        about = "Reopen a closed issue",
+        after_help = "If the issue has a closed parent, reopen that parent first. Use --recursive to set all descendants to open as well."
+    )]
     Reopen(ReopenArgs),
     #[command(alias = "note")]
     #[command(about = "Append a comment to an issue")]
@@ -224,6 +228,10 @@ pub(crate) struct ShowArgs {
 }
 
 #[derive(Debug, clap::Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap parses these independent switches into booleans"
+)]
 pub(crate) struct UpdateArgs {
     #[arg(help = "Issue ref or UUID")]
     issue: String,
@@ -236,6 +244,27 @@ pub(crate) struct UpdateArgs {
 
     #[arg(long, help = "Set status: open, in-progress, or closed")]
     status: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        requires = "status",
+        conflicts_with_all = [
+            "title",
+            "body",
+            "status_reason",
+            "clear_status_reason",
+            "issue_type",
+            "priority",
+            "labels",
+            "clear_labels",
+            "assignee",
+            "clear_assignee",
+            "reference",
+        ],
+        help = "Apply the status to all descendants"
+    )]
+    recursive: bool,
 
     #[arg(long, help = "Set a free-form explanation for the current status")]
     status_reason: Option<String>,
@@ -343,6 +372,9 @@ pub(crate) struct CloseArgs {
     #[arg(help = "Issue ref or UUID")]
     issue: String,
 
+    #[arg(short, long, help = "Close all unfinished descendants as well")]
+    recursive: bool,
+
     #[arg(
         long,
         help = "Optional close reason, for example completed or won't do"
@@ -354,6 +386,9 @@ pub(crate) struct CloseArgs {
 pub(crate) struct ReopenArgs {
     #[arg(help = "Issue ref or UUID")]
     issue: String,
+
+    #[arg(short, long, help = "Set all descendants to open as well")]
+    recursive: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -635,33 +670,34 @@ fn update(args: UpdateArgs, json: bool) -> Result<()> {
     }
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
+    let issue = Store::resolve_issue(&issues, &args.issue)?;
+    let issue_id = issue.id;
 
     let reference = if let Some(reference) = args.reference {
         let reference = IssueRef::parse(reference)?;
-        let issue = Store::resolve_issue(&issues, &args.issue)?;
-        Store::ensure_ref_available(&issues, &reference, Some(issue.id))?;
+        Store::ensure_ref_available(&issues, &reference, Some(issue_id))?;
         Some(reference)
     } else {
         None
     };
 
-    let issue = Store::resolve_issue_mut(&mut issues, &args.issue)?;
+    let status = args.status.as_deref().map(parse_status).transpose()?;
+    let descendants = if let Some(status) = status {
+        status_change_descendants(&issues, issue, status, args.recursive)?
+    } else {
+        Vec::new()
+    };
+
+    let now = now_rfc3339()?;
+    let issue = issue_mut_by_id(&mut issues, issue_id);
     if let Some(title) = args.title {
         issue.title = title;
     }
     if let Some(body) = args.body {
         issue.body = body;
     }
-    if let Some(status) = args.status {
-        let status = parse_status(&status)?;
-        if status.is_resolved() && issue.closed_at.is_none() {
-            let now = now_rfc3339()?;
-            issue.closed_at = Some(now);
-        } else if !status.is_resolved() {
-            issue.closed_at = None;
-            issue.status_reason = None;
-        }
-        issue.status = status;
+    if let Some(status) = status {
+        apply_status_update(issue, status, &now);
     }
     if let Some(status_reason) = args.status_reason {
         issue.status_reason = normalise_optional(Some(status_reason));
@@ -688,10 +724,9 @@ fn update(args: UpdateArgs, json: bool) -> Result<()> {
         issue.reference = reference;
     }
 
-    let now = now_rfc3339()?;
-    issue.touch(now);
+    issue.touch(now.clone());
     let updated = issue.clone();
-    store.save_issue(&updated)?;
+    save_issue_and_descendant_statuses(&store, &mut issues, &updated, descendants, &now)?;
     emit_issue(&store.config, &issues, &updated, json)
 }
 
@@ -806,8 +841,12 @@ fn unlink(args: UnlinkArgs, json: bool) -> Result<()> {
 fn close(args: CloseArgs, json: bool) -> Result<()> {
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
-    let issue = Store::resolve_issue_mut(&mut issues, &args.issue)?;
+    let issue = Store::resolve_issue(&issues, &args.issue)?;
+    let issue_id = issue.id;
+    let descendants =
+        status_change_descendants(&issues, issue, IssueStatus::Closed, args.recursive)?;
     let now = now_rfc3339()?;
+    let issue = issue_mut_by_id(&mut issues, issue_id);
     issue.status = IssueStatus::Closed;
     issue.closed_at = Some(now.clone());
     issue.touch(now.clone());
@@ -817,26 +856,130 @@ fn close(args: CloseArgs, json: bool) -> Result<()> {
     if let Some(reason) = reason {
         issue
             .comments
-            .push(Comment::new(default_actor(), reason, now));
+            .push(Comment::new(default_actor(), reason, now.clone()));
     }
 
     let updated = issue.clone();
-    store.save_issue(&updated)?;
+    save_issue_and_descendant_statuses(&store, &mut issues, &updated, descendants, &now)?;
     emit_issue(&store.config, &issues, &updated, json)
 }
 
 fn reopen(args: &ReopenArgs, json: bool) -> Result<()> {
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
-    let issue = Store::resolve_issue_mut(&mut issues, &args.issue)?;
-    issue.status = IssueStatus::Open;
-    issue.closed_at = None;
-    issue.status_reason = None;
+    let issue = Store::resolve_issue(&issues, &args.issue)?;
+    let issue_id = issue.id;
+    let descendants = status_change_descendants(&issues, issue, IssueStatus::Open, args.recursive)?;
     let now = now_rfc3339()?;
-    issue.touch(now);
+    let issue = issue_mut_by_id(&mut issues, issue_id);
+    apply_status_update(issue, IssueStatus::Open, &now);
+    issue.touch(now.clone());
     let updated = issue.clone();
-    store.save_issue(&updated)?;
+    save_issue_and_descendant_statuses(&store, &mut issues, &updated, descendants, &now)?;
     emit_issue(&store.config, &issues, &updated, json)
+}
+
+/// Validate the status change against the surrounding hierarchy and, for recursive
+/// changes, return descendant indices with each parent before its children.
+fn status_change_descendants(
+    issues: &[Issue],
+    issue: &Issue,
+    status: IssueStatus,
+    recursive: bool,
+) -> Result<Vec<usize>> {
+    if status.is_resolved() && !recursive {
+        let mut unfinished_children = issues
+            .iter()
+            .filter(|child| child.parent == Some(issue.id) && !child.status.is_resolved())
+            .map(|child| child.reference.as_str())
+            .collect::<Vec<_>>();
+        unfinished_children.sort_unstable();
+        ensure!(
+            unfinished_children.is_empty(),
+            UnfinishedChildrenSnafu {
+                parent: issue.reference.to_string(),
+                children: unfinished_children.join(", "),
+            }
+        );
+    }
+    if !status.is_resolved()
+        && let Some(parent_id) = issue.parent
+    {
+        let parent = issues
+            .iter()
+            .find(|parent| parent.id == parent_id)
+            .expect("validated parent issue must be present");
+        ensure_parent_allows_unfinished_child(parent, issue)?;
+    }
+
+    let mut descendants = Vec::new();
+    if recursive && !issue.children.is_empty() {
+        let indices_by_id = issues
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| (issue.id, index))
+            .collect::<HashMap<_, _>>();
+        descendants.extend(issue.children.iter().map(|id| indices_by_id[id]));
+        let mut next = 0;
+        while let Some(&index) = descendants.get(next) {
+            descendants.extend(issues[index].children.iter().map(|id| indices_by_id[id]));
+            next += 1;
+        }
+    }
+    Ok(descendants)
+}
+
+/// A child can become or remain unfinished only while its parent is unfinished.
+fn ensure_parent_allows_unfinished_child(parent: &Issue, child: &Issue) -> Result<()> {
+    ensure!(
+        !parent.status.is_resolved(),
+        ClosedParentSnafu {
+            parent: parent.reference.to_string(),
+            child: child.reference.to_string(),
+        }
+    );
+    Ok(())
+}
+
+/// Set status and maintain the closure timestamp as `update --status` does.
+fn apply_status_update(issue: &mut Issue, status: IssueStatus, now: &str) {
+    if status.is_resolved() && issue.closed_at.is_none() {
+        issue.closed_at = Some(now.to_string());
+    } else if !status.is_resolved() {
+        issue.closed_at = None;
+        issue.status_reason = None;
+    }
+    issue.status = status;
+}
+
+/// Persist validated changes children-first when closing and parents-first when
+/// opening, so an interrupted batch of successful writes preserves the hierarchy.
+fn save_issue_and_descendant_statuses(
+    store: &Store,
+    issues: &mut [Issue],
+    issue: &Issue,
+    mut descendants: Vec<usize>,
+    now: &str,
+) -> Result<()> {
+    let closing = issue.status.is_resolved();
+    if closing {
+        descendants.reverse();
+    } else {
+        store.save_issue(issue)?;
+    }
+    for index in descendants {
+        let descendant = &mut issues[index];
+        if descendant.status != issue.status {
+            apply_status_update(descendant, issue.status, now);
+            descendant.status_reason = None;
+            descendant.touch(now.to_string());
+            store.write_issue_data(descendant)?;
+        }
+    }
+    if closing {
+        store.save_issue(issue)?;
+    }
+    Ok(())
 }
 
 fn comment(args: CommentArgs, json: bool) -> Result<()> {
@@ -1092,7 +1235,7 @@ fn remove_relationship(
     modified_ids
 }
 
-/// Reject assigning a child that already belongs to a different parent.
+/// Reject changing the hierarchy in a way that violates its parent or status rules.
 fn ensure_child_can_be_linked(
     issues: &[Issue],
     endpoints: &RelationshipEndpoints<'_>,
@@ -1119,6 +1262,13 @@ fn ensure_child_can_be_linked(
             )
         }
     );
+    if !child.status.is_resolved() {
+        let parent = issues
+            .iter()
+            .find(|issue| issue.id == endpoints.source_id)
+            .expect("resolved source issue id must remain present");
+        ensure_parent_allows_unfinished_child(parent, child)?;
+    }
     Ok(())
 }
 

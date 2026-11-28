@@ -285,6 +285,11 @@ Use `gitrack close` when work is resolved. The optional reason is stored as
 `status_reason` and recorded as a comment, so the resolution remains visible in
 normal Git diffs.
 
+Close a parent's children before closing the parent, even for outcomes such as
+`won't do`. An `open` or `in-progress` child prevents closure. Reopen a closed
+parent before reopening or linking unfinished child work. These rules also apply
+to status changes made with `gitrack update --status`.
+
 Use explicit reasons for non-completion outcomes, and reopen when more work is
 needed:
 
@@ -292,6 +297,20 @@ needed:
 gitrack close gitrack-abc --reason "won't do" # Close work without completing it.
 gitrack reopen gitrack-abc # Move a closed issue back to open.
 ```
+
+Use `--recursive` (or `-r`) on `close`, `reopen`, or `update --status` to apply
+the requested status to every descendant. For example:
+
+```bash
+gitrack close gitrack-epic --recursive --reason completed
+gitrack reopen gitrack-epic -r
+gitrack update gitrack-epic --status in-progress -r
+```
+
+With `update --recursive`, `--status` is the only edit option. A reason supplied
+to `close --recursive` applies only to the selected issue. Changing a
+descendant's status clears its previous status reason. Descendants already at
+the requested status keep their timestamps and reasons.
 
 ### Export For Agents And Tools
 
