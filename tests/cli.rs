@@ -127,7 +127,10 @@ fn link_and_unlink_manage_hierarchy() {
             "--child",
         ],
     );
-    assert!(uuid_array_field(&issue_document(&workdir, &parent_id), "children").is_empty());
+    assert_eq!(
+        uuid_array_field(&issue_document(&workdir, &parent_id), "children"),
+        [] as [String; 0]
+    );
     assert_eq!(
         optional_uuid_field(&issue_document(&workdir, &child_id), "parent"),
         None
@@ -187,7 +190,10 @@ fn link_and_unlink_manage_blockers() {
             .len(),
         0
     );
-    assert!(uuid_array_field(&issue_document(&workdir, &prerequisite_id), "blocks").is_empty());
+    assert_eq!(
+        uuid_array_field(&issue_document(&workdir, &prerequisite_id), "blocks"),
+        [] as [String; 0]
+    );
 
     run_failure(
         &workdir,
@@ -242,8 +248,14 @@ fn link_and_unlink_manage_labelled_links() {
             "--bidirectional",
         ],
     );
-    assert!(link_entries(&issue_document(&workdir, &source_id)).is_empty());
-    assert!(link_entries(&issue_document(&workdir, &target_id)).is_empty());
+    assert_eq!(
+        link_entries(&issue_document(&workdir, &source_id)),
+        [] as [(String, String); 0]
+    );
+    assert_eq!(
+        link_entries(&issue_document(&workdir, &target_id)),
+        [] as [(String, String); 0]
+    );
 
     run_json(
         &workdir,
