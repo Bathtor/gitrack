@@ -224,6 +224,21 @@ impl Store {
     }
 
     pub(crate) fn save_issue(&self, issue: &Issue) -> Result<()> {
+        self.write_issue_data(issue)?;
+        #[cfg(not(windows))]
+        {
+            self.ensure_ref_alias(issue)?;
+            self.remove_stale_ref_aliases(issue)?;
+        }
+        Ok(())
+    }
+
+    /// Write the canonical issue file without updating ref aliases.
+    ///
+    /// Callers updating an existing issue may use this directly when its ref
+    /// and alias were validated on load and the ref is unchanged. Use
+    /// `save_issue` when creating an issue or changing its ref.
+    pub(crate) fn write_issue_data(&self, issue: &Issue) -> Result<()> {
         #[cfg(windows)]
         self.preflight_issue_save(issue)?;
         let path = self.issue_path(issue.id);
@@ -235,13 +250,7 @@ impl Store {
             path: canonical_dir.clone(),
         })?;
         let serialised = toml::to_string_pretty(issue).context(SerialiseTomlSnafu)?;
-        fs::write(&path, serialised).context(WriteFileSnafu { path })?;
-        #[cfg(not(windows))]
-        {
-            self.ensure_ref_alias(issue)?;
-            self.remove_stale_ref_aliases(issue)?;
-        }
-        Ok(())
+        fs::write(&path, serialised).context(WriteFileSnafu { path })
     }
 
     #[cfg(windows)]

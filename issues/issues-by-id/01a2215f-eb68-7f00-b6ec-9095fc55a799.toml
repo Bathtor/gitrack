@@ -1,0 +1,29 @@
+id = "01a2215f-eb68-7f00-b6ec-9095fc55a799"
+ref = "gitrack-4da"
+title = "Prevent closing parent issues with unfinished children"
+body = """
+## Goal
+
+Prevent gitrack from closing a parent while any linked child is `open` or `in-progress`. Provide an explicit recursive option for users who intend to change the status of a whole subtree.
+
+## Agreed plan
+
+1. In `src/commands.rs`, share a guard between `close` and `update --status closed`. Check direct child links using UUIDs and `IssueStatus::is_resolved()`. Reject the close for any reason while a child is unfinished, list all unfinished children by current ref in deterministic order, and validate before writing any issue changes or recording a reason.
+2. Reject `reopen`, `update --status open|in-progress`, and `link --child` when they would put unfinished child work under a closed parent. Allow links between closed issues. Tell users how to resolve the unfinished children, reopen the parent, or correct the hierarchy as appropriate. Keep `ready` and `--blocked-by` semantics as they are.
+3. Add `--recursive` (`-r`) to `close`, `reopen`, and `update --status`. Apply the requested status to all descendants through child links, including grandchildren, and leave descendants already at the target status untouched. Use the normal closure timestamp rules and clear stale status reasons on changed descendants. Recursive update accepts only --status and rejects combinations with any other edit flag. An explicit close reason and its comment apply to the selected issue only. Opening a subtree still requires its parent to be open or in progress. Keep the existing output format for the selected issue.
+4. Check command arguments before saving anything. Write recursive closes child-first and other recursive status changes parent-first so a partial batch of successful writes preserves the hierarchy rule and the requested status can be retried. The change covers normal CLI mutations. Separate concurrent writers, direct edits, and Git merges can still combine state independently.
+5. Document the behavior in the CLI help and README. Test both close paths, both unfinished statuses, leaf-to-root closure, reverse guards, recursive closure, reopen and updates across multiple levels, untouched descendants already at the target status, and unchanged files on rejection. Run formatting, tests, and pedantic Clippy."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 3
+assignee = "codex"
+created_at = "2026-11-28T08:57:44.040935Z"
+updated_at = "2026-11-28T09:49:58.208795Z"
+closed_at = "2026-11-28T09:49:58.208795Z"
+
+[[comments]]
+id = "01a2218f-be40-7eb3-ba67-6523cfe92cb6"
+author = "lkroll"
+body = "completed"
+created_at = "2026-11-28T09:49:58.208795Z"

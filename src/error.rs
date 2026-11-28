@@ -242,6 +242,18 @@ pub enum Error {
     ))]
     ResolvedIssue { reference: String, status: String },
 
+    /// A close was requested while at least one direct child was unfinished.
+    #[snafu(display(
+        "cannot close `{parent}` while it has unfinished children ({children}). Close them, use --recursive, or unlink children that belong elsewhere."
+    ))]
+    UnfinishedChildren { parent: String, children: String },
+
+    /// A status change or proposed child link would put unfinished work under a closed parent.
+    #[snafu(display(
+        "child `{child}` cannot be unfinished under closed parent `{parent}`. Reopen the parent first."
+    ))]
+    ClosedParent { parent: String, child: String },
+
     #[snafu(display("import failed: {reason}"))]
     Import { reason: String },
 }
