@@ -1,0 +1,24 @@
+id = "01a2ad2f-6070-7972-9cb1-da13bca29795"
+ref = "gitrack-8pm"
+title = "Create numbered child issues directly with --parent"
+body = """
+Add gitrack create "<title>" --parent <ref-or-UUID>. Resolve the parent before assigning the ref. By default allocate the next available numbered child ref such as gitrack-abc.1, then gitrack-abc.2. Allow an explicit --ref override. Record the issue and both sides of the parent relationship together. Validation failures must leave no orphan issue or partial link.
+
+Today create generates an independent ref before link --child learns about the parent. Keep standalone create and linking existing issues unchanged. Update CLI help, README and generated agent instructions to use direct child creation by default. Test numbering, collisions, nested children, explicit overrides, invalid or closed parents, existing blocker options and JSON output.
+
+Agreed plan
+Resolve --parent by ref or UUID before selecting the child ref. Append one more than the highest direct numeric suffix across all occupied refs under the current parent ref, including unrelated and closed issues. Start at .1 and preserve gaps. Support nesting and arbitrary valid --ref overrides. Reuse child validation and blocker handling in memory before any writes. Save each affected issue once using existing persistence semantics. Keep standalone creation, link --child, readiness and output formats unchanged. Update CLI help, README, generated instructions and managed AGENTS.md. Cover gaps, collisions, numbering beyond .9, nesting, UUIDs, overrides, validation failures with unchanged state, reciprocal links, blockers and JSON. Run formatting, tests and pedantic Clippy."""
+status = "closed"
+status_reason = "completed"
+type = "task"
+priority = 1
+assignee = "codex"
+created_at = "2026-12-25T12:31:32.976276Z"
+updated_at = "2026-12-28T08:13:21.678975Z"
+closed_at = "2026-12-28T08:13:21.678975Z"
+
+[[comments]]
+id = "01a2bbb6-138e-7260-881e-b6edfe55b7c4"
+author = "lkroll"
+body = "completed"
+created_at = "2026-12-28T08:13:21.678975Z"

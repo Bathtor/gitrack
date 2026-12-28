@@ -188,12 +188,12 @@ TL;DR:
 
 ```bash
 gitrack create "Fix parser" --body "Handle escaped delimiters" # Create a new issue.
-gitrack create "Escaped delimiters" --ref gitrack-abc.1 # Create a child issue.
+gitrack create "Escaped delimiters" --parent gitrack-abc # Create and link a child issue.
 ```
 
 Create issues with a title and, when useful, a body describing the work.
-Refs are generated automatically by default. Use `--ref` mainly for child issues
-or other cases where a human-chosen ref is useful.
+Refs are generated automatically by default. Use `--ref` when a human-chosen
+ref is useful.
 
 After creation, use `update`, `ref`, and `comment` to organise the issue without
 rewriting its stable UUID:
@@ -238,7 +238,7 @@ Common project-specific reasons include `planning`, `plan agreed`, `in review`,
 TL;DR:
 
 ```bash
-gitrack link gitrack-epic gitrack-epic.1 --child # Make gitrack-epic.1 a child.
+gitrack link gitrack-epic gitrack-task --child # Link two existing issues as parent and child.
 gitrack link gitrack-abc gitrack-def --blocked-by # Add gitrack-def as a blocker.
 gitrack link gitrack-abc gitrack-def --label "discovered from" # Add a labelled link.
 gitrack unlink gitrack-abc gitrack-def --blocked-by # Remove that blocker.
@@ -250,12 +250,14 @@ truth. Parent/child links are for hierarchy, `--blocked-by` links are for
 ordering constraints, and labelled links are for loose context such as
 `discovered from` or `relates to`.
 
-When splitting a larger task, create child issues with explicit dotted refs and
-link them back to their parent:
+When splitting a larger task, create child issues directly with `--parent`
+using the parent's ref or UUID. The child gets a ref such as `gitrack-abc.1`
+and its parent link is recorded at creation. Numbering starts at 1 and
+continues after the highest existing direct numeric suffix for the parent's
+current ref. Use `--ref` to override the generated ref.
 
 ```bash
-gitrack create "Document link output" --ref gitrack-abc.1 # Create a child-shaped ref.
-gitrack link gitrack-abc gitrack-abc.1 --child # Record the parent/child relation.
+gitrack create "Document link output" --parent gitrack-abc
 ```
 
 When one slice must land before another, add a blocking relationship. The

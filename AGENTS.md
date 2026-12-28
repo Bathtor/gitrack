@@ -61,11 +61,12 @@ This project uses [`gitrack`](https://github.com/Bathtor/gitrack) for Git-native
 - Use `gitrack ready --json` to find unblocked open work.
 - Check `stats.skipped` in `gitrack list --json` and `gitrack ready --json` output; rerun with `-n <COUNT>` when the default limit hides needed work.
 - Use `gitrack create "<title>" --body "<body>" --json` to record new work and let gitrack generate the ref when possible.
-- Avoid manual `--ref` naming where possible; it is mainly for child tasks or rare cases where a human-chosen ref improves clarity.
+- Avoid manual `--ref` naming except when a human-chosen ref improves clarity.
 - Use `gitrack show <ref> --json` before changing an issue.
 - Use `gitrack claim <ref> --assignee <name> --json` before starting assigned work.
 - Use `gitrack update <ref> --body <text> --json` to keep the current issue description and plan up to date.
-- Use `gitrack link <parent> <child> --child --json` when splitting work into child issues.
+- Use `gitrack create "<title>" --parent <ref-or-UUID> --json` to create a child issue with an automatically numbered ref.
+- Use `gitrack link <parent> <child> --child --json` to link existing issues as parent and child.
 - Use `gitrack link <issue> <blocker> --blocked-by --json` when one issue must wait for another.
 - Use labelled `gitrack link <source> <target> --label <label> --json` for loose one-way context.
 - Use comments for chronological notes, review observations, and progress history.
@@ -110,7 +111,7 @@ Create the branch before claiming the issue so the claim is committed on that br
 
 #### When Work Splits Into Children
 
-Create child issues and link them with `gitrack link <parent> <child> --child --json`.
+Create child issues with `gitrack create "<title>" --parent <ref-or-UUID> --json`.
 
 If the split issues have ordering constraints, link them with `gitrack link <issue> <blocker> --blocked-by --json`.
 

@@ -79,6 +79,207 @@ fn cli_tracks_blocked_and_ready_work() {
 }
 
 #[test]
+fn create_child_numbers_refs_past_closed_and_unrelated_issues() {
+    let (_temp, workdir) = initialised_workdir();
+    let parent = create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    let parent_ref = issue_ref(&parent);
+    let first = run_json(
+        &workdir,
+        &["--json", "create", "First", "--parent", &parent_ref],
+    );
+    assert_eq!(first["ref"], "project-parent.1");
+    assert_eq!(first["parent"]["id"], parent["id"]);
+    assert_eq!(first["ready"], true);
+
+    let first_id = issue_id(&first);
+    let nested = run_json(
+        &workdir,
+        &["--json", "create", "Nested", "--parent", &first_id],
+    );
+    assert_eq!(nested["ref"], "project-parent.1.1");
+    assert_eq!(nested["parent"]["id"], first["id"]);
+
+    create_issue_with_priority(&workdir, "Unrelated dotted ref", "project-parent.99.1", 3);
+    let second = run_json(
+        &workdir,
+        &["--json", "create", "Second", "--parent", &parent_ref],
+    );
+    assert_eq!(second["ref"], "project-parent.2");
+
+    create_issue_with_priority(&workdir, "Unrelated closed issue", "project-parent.09", 3);
+    run_success(&workdir, &["close", "project-parent.09"]);
+    for (title, reference) in [
+        ("Third", "project-parent.10"),
+        ("Fourth", "project-parent.11"),
+    ] {
+        let next = run_json(
+            &workdir,
+            &["--json", "create", title, "--parent", &parent_ref],
+        );
+        assert_eq!(next["ref"], reference);
+    }
+
+    run_success(&workdir, &["ref", &parent_ref, "project-renamed"]);
+    let renamed = run_json(
+        &workdir,
+        &[
+            "--json",
+            "create",
+            "After rename",
+            "--parent",
+            &issue_id(&parent),
+        ],
+    );
+    assert_eq!(renamed["ref"], "project-renamed.1");
+    assert_eq!(renamed["parent"]["ref"], "project-renamed");
+    assert_eq!(renamed["parent"]["id"], parent["id"]);
+}
+
+#[test]
+fn create_child_saves_explicit_ref_and_reciprocal_relationships() {
+    let (_temp, workdir) = initialised_workdir();
+    let parent = create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    let blocker = create_issue_with_priority(&workdir, "Blocker", "project-blocker", 3);
+    let parent_id = issue_id(&parent);
+    let blocker_id = issue_id(&blocker);
+    let child = run_json(
+        &workdir,
+        &[
+            "--json",
+            "create",
+            "Child",
+            "--parent",
+            &parent_id,
+            "--ref",
+            "project-custom",
+            "--blocked-by",
+            "project-parent",
+            "--blocked-by",
+            &parent_id,
+            "--blocked-by",
+            &blocker_id,
+        ],
+    );
+    assert_eq!(child["ref"], "project-custom");
+    assert_eq!(child["parent"]["ref"], "project-parent");
+    assert_eq!(child["ready"], false);
+    let blocker_refs = child["blocked_by"]
+        .as_array()
+        .expect("blockers array")
+        .iter()
+        .map(|blocker| blocker["ref"].as_str().expect("blocker ref"))
+        .collect::<Vec<_>>();
+    assert_eq!(blocker_refs.len(), 2);
+    assert!(blocker_refs.contains(&"project-parent"));
+    assert!(blocker_refs.contains(&"project-blocker"));
+
+    let child_id = issue_id(&child);
+    let expected_child_ids = std::slice::from_ref(&child_id);
+    assert_ref_alias_points_to(&workdir, "project-custom", &child_id);
+    let parent_document = issue_document(&workdir, &parent_id);
+    assert_eq!(
+        uuid_array_field(&parent_document, "children"),
+        expected_child_ids
+    );
+    assert_eq!(
+        uuid_array_field(&parent_document, "blocks"),
+        expected_child_ids
+    );
+    let blocker_document = issue_document(&workdir, &blocker_id);
+    assert_eq!(
+        uuid_array_field(&blocker_document, "blocks"),
+        expected_child_ids
+    );
+    assert_eq!(
+        optional_uuid_field(&issue_document(&workdir, &child_id), "parent"),
+        Some(parent_id)
+    );
+    assert_eq!(
+        run_json(&workdir, &["--json", "show", "project-custom"]),
+        child
+    );
+}
+
+#[test]
+fn create_child_validation_failures_leave_issue_store_unchanged() {
+    let (_temp, workdir) = initialised_workdir();
+    create_issue_with_priority(&workdir, "Open parent", "project-open", 3);
+    create_issue_with_priority(&workdir, "Closed parent", "project-closed", 3);
+    create_issue_with_priority(&workdir, "Blocker", "project-blocker", 3);
+    run_success(&workdir, &["close", "project-closed"]);
+    let before = run_success(&workdir, &["export", "json"]).stdout;
+
+    for (options, expected_error) in [
+        (
+            &["--parent", "missing-parent"][..],
+            "error: issue `missing-parent` was not found\n",
+        ),
+        (
+            &[
+                "--parent",
+                "project-closed",
+                "--blocked-by",
+                "project-blocker",
+            ][..],
+            "error: child `project-closed.1` cannot be unfinished under closed parent \
+             `project-closed`. Reopen the parent first.\n",
+        ),
+        (
+            &[
+                "--parent",
+                "project-open",
+                "--blocked-by",
+                "project-blocker",
+                "--blocked-by",
+                "missing-blocker",
+            ][..],
+            "error: issue `missing-blocker` was not found\n",
+        ),
+        (
+            &["--parent", "project-open", "--ref", "project-blocker"][..],
+            "error: ref `project-blocker` is already used by another issue\n",
+        ),
+        (
+            &["--parent", "project-open", "--ref", "invalid/ref"][..],
+            "error: invalid ref `invalid/ref`: only ASCII letters, digits, dots, underscores, \
+             and dashes are supported\n",
+        ),
+    ] {
+        let mut args = vec!["create", "Rejected child"];
+        args.extend_from_slice(options);
+        let result = run_failure(&workdir, &args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(stderr, expected_error);
+        assert_eq!(run_success(&workdir, &["export", "json"]).stdout, before);
+    }
+}
+
+#[test]
+fn create_child_checks_alias_collisions_before_writing() {
+    let (_temp, workdir) = initialised_workdir();
+    create_issue_with_priority(&workdir, "Parent", "project-parent", 3);
+    create_issue_with_priority(&workdir, "Other issue", "Project-parent.1", 3);
+    let alias = workdir.join("issues").join("project-parent.1.toml");
+
+    if alias.exists() {
+        let before = run_success(&workdir, &["export", "json"]).stdout;
+        let failed = run_failure(&workdir, &["create", "Child", "--parent", "project-parent"]);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert_eq!(
+            stderr,
+            "error: ref `project-parent.1` is already used by another issue\n"
+        );
+        assert_eq!(run_success(&workdir, &["export", "json"]).stdout, before);
+    } else {
+        let child = run_json(
+            &workdir,
+            &["--json", "create", "Child", "--parent", "project-parent"],
+        );
+        assert_eq!(child["ref"], "project-parent.1");
+    }
+}
+
+#[test]
 fn link_and_unlink_manage_hierarchy() {
     let (_temp, workdir) = initialised_workdir();
     let parent = run_json(
@@ -1295,6 +1496,11 @@ fn help_text_describes_common_agent_workflows() {
     assert!(!root_stdout.contains("\n  help     "));
     assert!(!root_stdout.contains("\n  block"));
 
+    let create_help = run_success(&workdir, &["create", "--help"]);
+    let create_stdout = String::from_utf8_lossy(&create_help.stdout);
+    assert!(create_stdout.contains("--parent <REF_OR_UUID>"));
+    assert!(create_stdout.contains("highest occupied suffix"));
+
     let claim_help = run_success(&workdir, &["claim", "--help"]);
     let claim_stdout = String::from_utf8_lossy(&claim_help.stdout);
     assert!(claim_stdout.contains("move it to in-progress"));
@@ -1398,7 +1604,8 @@ fn agents_update_replaces_managed_block_and_appends_workflow() {
     assert_eq!(update["changed"], true);
     assert!(agents_content.contains("Git-native issue tracking"));
     assert!(agents_content.contains("gitrack create \"<title>\" --body \"<body>\" --json"));
-    assert!(agents_content.contains("Avoid manual `--ref` naming where possible"));
+    assert!(agents_content.contains("Avoid manual `--ref` naming"));
+    assert!(agents_content.contains("gitrack create \"<title>\" --parent <ref-or-UUID> --json"));
     assert!(agents_content.contains("## Suggested gitrack Workflow"));
     assert!(agents_content.contains("#### Core Loop"));
     assert!(agents_content.contains("#### When Work Splits Into Children"));

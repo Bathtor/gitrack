@@ -368,6 +368,51 @@ impl Store {
         generated_ref_for_token(self.config.ref_prefix.as_str(), &token, &existing_refs)
     }
 
+    /// Append the next number after the highest occupied direct numeric suffix.
+    pub(crate) fn generated_child_ref(issues: &[Issue], parent: &IssueRef) -> Result<IssueRef> {
+        let mut highest = "0";
+        for issue in issues {
+            let Some((prefix, suffix)) = issue.reference.as_str().rsplit_once('.') else {
+                continue;
+            };
+            if prefix == parent.as_str()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|digit| digit.is_ascii_digit())
+            {
+                let suffix = suffix.trim_start_matches('0');
+                if (suffix.len(), suffix) > (highest.len(), highest) {
+                    highest = suffix;
+                }
+            }
+        }
+
+        // Increment the decimal representation directly because refs can contain
+        // numeric suffixes larger than the largest machine integer.
+        let mut digits = highest.as_bytes().to_vec();
+        if let Some(index) = digits.iter().rposition(|digit| *digit != b'9') {
+            digits[index] += 1;
+            digits[index + 1..].fill(b'0');
+        } else {
+            digits.fill(b'0');
+            digits.insert(0, b'1');
+        }
+        let next = String::from_utf8(digits).expect("suffix must remain ASCII");
+        IssueRef::parse(format!("{parent}.{next}"))
+    }
+
+    /// Check the output path before creating a child, including case-folded collisions.
+    pub(crate) fn ensure_ref_alias_available(&self, reference: &IssueRef) -> Result<()> {
+        let path = self.ref_alias_path(reference);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => RefExistsSnafu {
+                reference: reference.to_string(),
+            }
+            .fail(),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(source).context(ReadMetadataSnafu { path }),
+        }
+    }
+
     #[cfg(windows)]
     /// Ensure a Windows save updates an existing issue without changing its ref.
     fn preflight_issue_save(&self, issue: &Issue) -> Result<()> {
@@ -1008,6 +1053,19 @@ mod tests {
     }
 
     #[test]
+    fn generated_child_ref_increments_suffixes_larger_than_machine_integers() {
+        let parent = test_issue("project-parent");
+        let occupied = test_issue("project-parent.9999999999999999999999999999999999999999");
+        let reference = Store::generated_child_ref(&[occupied], &parent.reference)
+            .expect("generated child ref");
+
+        assert_eq!(
+            reference.as_str(),
+            "project-parent.10000000000000000000000000000000000000000"
+        );
+    }
+
+    #[test]
     fn generated_ref_uses_minimum_base36_suffix() {
         let existing_refs = HashSet::new();
         let reference =
@@ -1098,9 +1156,19 @@ mod tests {
         let (_temp, store) = test_store();
         let issue = test_issue("project-a1b2c3d4");
 
+        store
+            .ensure_ref_alias_available(&issue.reference)
+            .expect("ref alias starts available");
         store.save_issue(&issue).expect("save issue");
 
         assert_ref_alias(&store, &issue);
+        let error = store
+            .ensure_ref_alias_available(&issue.reference)
+            .expect_err("saved ref alias is occupied");
+        assert!(matches!(
+            error,
+            Error::RefExists { reference } if reference == issue.reference.as_str()
+        ));
     }
 
     #[cfg(not(windows))]

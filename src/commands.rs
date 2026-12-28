@@ -41,7 +41,7 @@ const DEFAULT_LINK_LABEL: &str = "relates to";
     about = "A small Git-native issue tracker",
     disable_help_subcommand = true,
     long_about = "gitrack stores issue state as ordinary tracked files in the current Git working tree. Use --json for deterministic output suitable for coding agents.",
-    after_help = "Examples:\n  gitrack init\n  gitrack --json create \"Fix parser\" --blocked-by gitrack-abc\n  gitrack ready\n  gitrack claim gitrack-abc --assignee agent\n  gitrack close gitrack-abc --reason completed\n  gitrack export json --pretty"
+    after_help = "Examples:\n  gitrack init\n  gitrack --json create \"Fix parser\" --blocked-by gitrack-abc\n  gitrack --json create \"Handle escaped delimiters\" --parent gitrack-abc\n  gitrack ready\n  gitrack claim gitrack-abc --assignee agent\n  gitrack close gitrack-abc --reason completed\n  gitrack export json --pretty"
 )]
 pub struct Cli {
     #[arg(long, global = true, help = "Emit deterministic JSON where supported")]
@@ -64,7 +64,7 @@ pub(crate) enum Command {
     )]
     #[cfg_attr(not(windows), command(about = "Create a new issue"))]
     #[command(
-        after_help = "Refs are generated automatically unless --ref is provided. Use explicit refs mainly for child issues such as parent.1."
+        after_help = "Refs are generated automatically unless --ref is provided. With --parent, the child ref uses the parent's current ref and the next number after its highest occupied suffix, starting at .1. Reopen a closed parent before creating a child."
     )]
     Create(CreateArgs),
     #[command(
@@ -186,7 +186,14 @@ pub(crate) struct CreateArgs {
     #[arg(long, help = "Assignee to set at creation time")]
     assignee: Option<String>,
 
-    #[arg(long = "ref", help = "Explicit user-visible ref, for example parent.1")]
+    #[arg(
+        long = "parent",
+        value_name = "REF_OR_UUID",
+        help = "Create a child of this issue"
+    )]
+    parent: Option<String>,
+
+    #[arg(long = "ref", help = "Override the generated user-visible ref")]
     reference: Option<String>,
 
     #[arg(long = "blocked-by", help = "Issue ref or UUID that blocks this issue")]
@@ -537,20 +544,31 @@ fn acknowledge_windows_init_limitations() -> Result<()> {
     Ok(())
 }
 
+/// Validate and prepare all reciprocal links in memory before writing any issue files.
 fn create(args: CreateArgs, json: bool) -> Result<()> {
     #[cfg(windows)]
     Store::ensure_ref_alias_mutation_supported("issue creation (`gitrack create`)")?;
     let store = Store::open(Path::new("."))?;
     let mut issues = store.load_issues()?;
+    let parent = args
+        .parent
+        .as_deref()
+        .map(|identifier| Store::resolve_issue(&issues, identifier))
+        .transpose()?;
     let id = Uuid::now_v7();
-    let reference = match args.reference {
-        Some(reference) => {
+    let reference = match (args.reference, parent) {
+        (Some(reference), _) => {
             let reference = IssueRef::parse(reference)?;
             Store::ensure_ref_available(&issues, &reference, None)?;
             reference
         }
-        None => store.generated_ref(&issues)?,
+        (None, Some(parent)) => Store::generated_child_ref(&issues, &parent.reference)?,
+        (None, None) => store.generated_ref(&issues)?,
     };
+    if parent.is_some() {
+        store.ensure_ref_alias_available(&reference)?;
+    }
+    let parent = parent.map(|parent| (parent.id, parent.reference.clone()));
     let blocked_by = resolve_many(&issues, args.blocked_by)?;
     let now = now_rfc3339()?;
     let issue_type = match args.issue_type {
@@ -571,13 +589,36 @@ fn create(args: CreateArgs, json: bool) -> Result<()> {
         blocked_by: blocked_by.clone(),
         now: now.clone(),
     });
-    let modified_blockers = add_blocked_issue_to_blockers(&mut issues, &blocked_by, issue.id, &now);
+    let created_index = issues.len();
+    issues.push(issue);
+    let mut modified_ids = add_blocked_issue_to_blockers(&mut issues, &blocked_by, id, &now);
+    if let Some((parent_id, parent_reference)) = parent {
+        let child_reference = issues[created_index].reference.clone();
+        let endpoints = RelationshipEndpoints {
+            source_id: parent_id,
+            source_reference: parent_reference.as_str(),
+            target_id: id,
+            target_reference: child_reference.as_str(),
+        };
+        let changed = add_relationship(
+            &mut issues,
+            &endpoints,
+            &RelationshipKind::Child,
+            false,
+            &now,
+        )?;
+        modified_ids.extend(changed);
+        // The new issue has its own save below. Exclude it from the batch of
+        // existing issues so it is written only once.
+        modified_ids.retain(|modified_id| *modified_id != id);
+    }
 
-    store.save_issue(&issue)?;
-    save_issues_by_id(&store, &issues, &modified_blockers)?;
-    let mut all_issues = issues;
-    all_issues.push(issue.clone());
-    emit_issue(&store.config, &all_issues, &issue, json)
+    // Preserve the create write order by saving the new issue and its alias
+    // before writing the existing issues that now refer to it.
+    let issue = &issues[created_index];
+    store.save_issue(issue)?;
+    save_issues_by_id(&store, &issues, &modified_ids)?;
+    emit_issue(&store.config, &issues, issue, json)
 }
 
 fn list(args: &ListArgs, json: bool) -> Result<()> {
